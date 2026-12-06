@@ -109,10 +109,10 @@ def _prune_rate_limit_buckets_unlocked(now: float, force: bool = False) -> None:
         for ip in stale:
             del _rate_limit_buckets[ip]
         if len(_rate_limit_buckets) >= RATE_LIMIT_MAX_BUCKETS:
-            excess = len(_rate_limit_buckets) - RATE_LIMIT_MAX_BUCKETS + 1
-            oldest = sorted(_rate_limit_buckets.keys(), key=lambda k: _rate_limit_buckets[k][1])[:excess]
-            for ip in oldest:
-                del _rate_limit_buckets[ip]
+            # The normal path only needs to make room for the next client.
+            # Finding one minimum is linear and avoids sorting every bucket.
+            oldest = min(_rate_limit_buckets.items(), key=lambda item: item[1][1])[0]
+            del _rate_limit_buckets[oldest]
         _last_prune_time = now
 
 
@@ -171,7 +171,11 @@ def _save_json(path: Path, data: Any) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(4)}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        with tmp.open("w", encoding="utf-8") as f:
+        # Create the temporary state file with its final private mode. This
+        # keeps a crash between os.replace() and the best-effort final chmod
+        # from exposing node passwords or Hub tokens through the umask.
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
             f.write("\n")
             f.flush()
@@ -510,6 +514,7 @@ def sync_domain_nodes(payload: dict) -> list[dict]:
             n for n in existing
             if not in_scope(n)
         ]
+        used_ids = {str(n.get("id")) for n in keep}
         by_identity = {
             (n.get("password"), n.get("name")): n
             for n in existing
@@ -530,6 +535,12 @@ def sync_domain_nodes(payload: dict) -> list[dict]:
                 node["created_at"] = old.get("created_at") or now
             else:
                 node["created_at"] = now
+            # A caller may replay a node ID from another sync scope. IDs are
+            # global management keys, so never let one batch create duplicates
+            # that would make delete-by-ID affect multiple nodes.
+            if node["id"] in used_ids:
+                node["id"] = new_node_id()
+            used_ids.add(node["id"])
             keep.append(node)
         _save_nodes_unlocked(keep)
     return incoming

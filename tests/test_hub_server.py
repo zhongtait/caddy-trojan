@@ -6,6 +6,7 @@ import json
 import os
 import runpy
 import socket
+import stat
 import sys
 import tempfile
 import threading
@@ -166,6 +167,8 @@ class HubStateTests(unittest.TestCase):
 
     def test_config_and_atomic_write_error_paths(self):
         hub.ensure_config()
+        hub.save_nodes([])
+        self.assertEqual(0o600, stat.S_IMODE(hub.NODES_FILE.stat().st_mode))
         with mock.patch.object(hub.os, "chmod", side_effect=OSError):
             hub.save_nodes([])
         cfg = json.loads(hub.CFG_FILE.read_text(encoding="utf-8"))
@@ -432,6 +435,27 @@ class HubStateTests(unittest.TestCase):
 
         self.assertNotEqual(other_scope["id"], synced[0]["id"])
         self.assertEqual(2, len(hub.load_nodes()))
+
+    def test_sync_replaces_conflicting_id_from_another_scope(self):
+        hub.ensure_config()
+        existing = hub.upsert_node(
+            {"domain": "old.example.com", "password": "old", "name": "old"}
+        )
+
+        synced = hub.sync_domain_nodes(
+            {
+                "domain": "new.example.com",
+                "server": "new.example.com",
+                "nodes": [
+                    {"id": existing["id"], "password": "new", "name": "new"}
+                ],
+            }
+        )
+
+        nodes = hub.load_nodes()
+        self.assertNotEqual(existing["id"], synced[0]["id"])
+        self.assertEqual(2, len(nodes))
+        self.assertEqual(2, len({node["id"] for node in nodes}))
 
     def test_sync_scope_treats_legacy_missing_server_as_domain(self):
         hub.ensure_config()

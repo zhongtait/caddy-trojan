@@ -776,8 +776,12 @@ detect_public_ip() {
             local ip
             ip=$(curl -fsS --connect-timeout 3 --max-time 6 "$svc" 2>/dev/null | tr -d '[:space:]')
             if is_ipv4 "$ip"; then
-                printf '%s\n' "$ip" > "$tmpdir/found.$$"
-                mv -n "$tmpdir/found.$$" "$tmpdir/found" 2>/dev/null || true
+                # Each probe needs its own staging file.  $$ is shared by all
+                # subshells, so using it here lets concurrent probes truncate
+                # or move one another's result before the winner is observed.
+                local result_file="$tmpdir/result-${i}"
+                printf '%s\n' "$ip" > "$result_file"
+                mv -n "$result_file" "$tmpdir/found" 2>/dev/null || true
             fi
         ) &
         pids+=($!)
