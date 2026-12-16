@@ -35,6 +35,26 @@ done
 
 unit_name="easytrojan-integration-caddy.service"
 unit_file="/run/systemd/system/${unit_name}"
+systemctl() {
+    local arg action="$1"
+    shift
+    local -a args=()
+    for arg in "$@"; do
+        case "$arg" in
+            caddy|caddy.service) args+=("$unit_name") ;;
+            *) args+=("$arg") ;;
+        esac
+    done
+    if [ "$action" = restart ] && [ "${fail_restart_once:-0}" = 1 ]; then
+        fail_restart_once=0
+        # Fail after the real candidate ran, so rollback must also revoke the
+        # user it persisted through memory+caddy before returning to the old app.
+        command systemctl "$action" "${args[@]}" || return 1
+        return 1
+    fi
+    command systemctl "$action" "${args[@]}"
+}
+
 if [ -e "$unit_file" ] || systemctl cat "$unit_name" >/dev/null 2>&1; then
     die "integration unit already exists: $unit_name"
 fi
@@ -68,6 +88,7 @@ cleanup() {
         systemctl status "$unit_name" --no-pager >&2
     fi
     systemctl stop "$unit_name" >/dev/null 2>&1
+    systemctl disable "$unit_name" >/dev/null 2>&1
     systemctl reset-failed "$unit_name" >/dev/null 2>&1
     rm -f -- "$unit_file"
     systemctl daemon-reload >/dev/null 2>&1
@@ -112,6 +133,7 @@ PASSWD_FILE="$TROJAN_DIR/passwd.txt"
 CONFIG_LOCK_FILE="$TROJAN_DIR/.config.lock"
 DOMAIN_FILE="$TROJAN_DIR/domain.txt"
 OUTBOUND_IP_PRIORITY_FILE="$TROJAN_DIR/outbound-ip-priority.txt"
+WS_PATH_FILE="$TROJAN_DIR/ws-path.txt"
 TLS_MODE_FILE="$TROJAN_DIR/tls-mode.txt"
 TLS_CERT_FILE_REC="$TROJAN_DIR/tls-cert.path"
 TLS_KEY_FILE_REC="$TROJAN_DIR/tls-key.path"
@@ -147,6 +169,8 @@ hub_enabled() { return 1; }
 . "$repo_root/lib/caddy.sh"
 # shellcheck source=../lib/system.sh
 . "$repo_root/lib/system.sh"
+# shellcheck source=../lib/install.sh
+. "$repo_root/lib/install.sh"
 
 mkdir -p "$ORIGIN_CERT_DIR" "$WWW_DIR" "$TROJAN_DIR" \
     "$CADDY_XDG_CONFIG_HOME" "$CADDY_DATA_DIR"
@@ -175,6 +199,8 @@ grep -q "admin 127.0.0.1:${admin_port}" "$CADDYFILE" \
     || die "generated config did not use the isolated Admin API port"
 grep -q "servers :${https_port}" "$CADDYFILE" \
     || die "generated config did not use the isolated HTTPS port"
+grep -qx "    http_port ${http_port}" "$CADDYFILE" \
+    || die "Caddy automatic redirects did not use the isolated HTTP port"
 grep -q '^[[:space:]]*memory caddy$' "$CADDYFILE" \
     || die "generated config did not enable the memory+caddy upstream"
 
@@ -236,6 +262,10 @@ print_target_restore_metrics
 
 http_body=$(curl -fsS "http://127.0.0.1:${http_port}/.well-known/acme-challenge/health")
 grep -q integration-http-v1 <<<"$http_body" || die "HTTP challenge endpoint is unhealthy"
+redirect_url=$(curl -sS -o /dev/null -w '%{redirect_url}' \
+    -H "Host: ${test_domain}" "http://127.0.0.1:${http_port}/redirect-test")
+[ "$redirect_url" = "https://${test_domain}:${https_port}/redirect-test" ] \
+    || die "HTTP redirect did not use the isolated HTTPS port: $redirect_url"
 site_url="https://${test_domain}:${https_port}/"
 site_body=$(curl -kfsS --http1.1 --resolve "${test_domain}:${https_port}:127.0.0.1" "$site_url")
 grep -q integration-v1 <<<"$site_body" || die "HTTPS camouflage endpoint is unhealthy"
@@ -306,6 +336,113 @@ grep -q integration-reload-password <<<"$admin_config" \
 site_body=$(curl -kfsS --http1.1 --resolve "${test_domain}:${https_port}:127.0.0.1" "$site_url")
 grep -q integration-v1 <<<"$site_body" || die "HTTPS endpoint failed after reload"
 
+log "checking reinstall failures against the running service"
+# Use the install entry point with local fixtures for downloads, DNS and system
+# tuning. All Caddy validation, file activation and service operations are real.
+require_root() { [ "$(id -u)" -eq 0 ] || die "install requires root"; }
+ensure_install_dependencies() { :; }
+detect_public_ip() { printf '192.0.2.1'; }
+enable_bbr() { :; }
+write_camouflage_site() { :; }
+setup_renew_timer() { :; }
+install_self() { :; }
+RED="" GREEN="" YELLOW="" CYAN="" NC=""
+caddy_domain="$test_domain"
+outbound_ip_priority=ipv4
+ws_path=/integration-candidate
+skip_domain_check=1
+tls_mode=origin
+origin_cert_src="$ORIGIN_CERT_DEFAULT"
+origin_key_src="$ORIGIN_KEY_DEFAULT"
+trojan_passwd=integration-failed-install-password
+failed_key=$(printf '%s' "$trojan_passwd" | openssl dgst -sha224 | awk '{print $NF}')
+
+download_caddy() {
+    if [ "$install_failure" = download ]; then
+        return 1
+    fi
+    if [ "$install_failure" = validation ]; then
+        printf '#!/bin/bash\n[ "$1" = version ]\n' > "$CADDY_BIN"
+        chmod 0755 "$CADDY_BIN"
+    else
+        install -m 0755 "$caddy_source" "$CADDY_BIN"
+    fi
+}
+
+snapshot_files=("$CADDY_BIN" "$CADDY_UNIT_FILE" "$CADDYFILE" "${CADDYFILE}.bak"
+    "$DOMAIN_FILE" "$PASSWD_FILE" "$OUTBOUND_IP_PRIORITY_FILE" "$MANAGED_MARKER"
+    "$WS_PATH_FILE"
+    "$TLS_MODE_FILE" "$TLS_CERT_FILE_REC" "$TLS_KEY_FILE_REC"
+    "$ORIGIN_CERT_DEFAULT" "$ORIGIN_KEY_DEFAULT")
+sha256sum "${snapshot_files[@]}" > "$config_root/before-install.sha256"
+printf 'previous certificate state\n' > "$CADDY_DATA_DIR/certificates/previous-state"
+printf 'previous ACME state\n' > "$CADDY_DATA_DIR/acme/previous-state"
+
+for install_failure in download validation restart certificate; do
+    pid_before=$(systemctl show "$unit_name" --property MainPID --value)
+    (
+        trap - EXIT INT TERM
+        fail_restart_once=0
+        if [ "$install_failure" = restart ]; then
+            fail_restart_once=1
+        elif [ "$install_failure" = certificate ]; then
+            caddy_domain=reinstall.easytrojan.invalid
+            tls_mode=auto
+            # Trigger the issuance timeout promptly, after a real process start
+            # on a different domain has moved the previous certificate storage.
+            find_domain_certificate() { return 1; }
+            sleep() { :; }
+        fi
+        do_install
+    ) > "$config_root/install-${install_failure}.log" 2>&1 &
+    install_pid=$!
+    if wait "$install_pid"; then
+        cat "$config_root/install-${install_failure}.log" >&2
+        die "reinstall unexpectedly succeeded during the ${install_failure} failure"
+    fi
+    sha256sum --check --status "$config_root/before-install.sha256" \
+        || die "${install_failure} failure did not restore the previous install files"
+    systemctl is-active --quiet "$unit_name" \
+        || die "${install_failure} failure left the old Caddy service stopped"
+    wait_for_admin_api || die "${install_failure} failure left the old API unavailable"
+    verify_synthetic_traffic "$synthetic_target_records"
+    pid_after=$(systemctl show "$unit_name" --property MainPID --value)
+    if [ "$install_failure" = download ] || [ "$install_failure" = validation ]; then
+        [ "$pid_after" = "$pid_before" ] \
+            || die "${install_failure} failure replaced the running Caddy process"
+    fi
+    [ ! -e "$CADDY_DATA_DIR/trojan/$failed_key" ] \
+        || die "${install_failure} failure retained the candidate password in Caddy storage"
+    restored_users=$(curl -fsS "${ADMIN_API}/trojan/users")
+    ! grep -q "$failed_key" <<<"$restored_users" \
+        || die "${install_failure} failure kept the candidate password active"
+    while IFS= read -r dynamic_key; do
+        grep -q "$dynamic_key" <<<"$restored_users" \
+            || die "${install_failure} failure removed a previously persisted user"
+    done < "$dynamic_keys_file"
+    site_body=$(curl -kfsS --http1.1 --resolve "${test_domain}:${https_port}:127.0.0.1" "$site_url")
+    grep -q integration-v1 <<<"$site_body" \
+        || die "${install_failure} failure left the previous HTTPS endpoint unavailable"
+    grep -qx 'previous certificate state' "$CADDY_DATA_DIR/certificates/previous-state" \
+        || die "${install_failure} failure lost previous certificate storage"
+    grep -qx 'previous ACME state' "$CADDY_DATA_DIR/acme/previous-state" \
+        || die "${install_failure} failure lost previous ACME storage"
+    [ -z "$(find "$binary_root" -name '*.new.*' -o -name '*.backup.*')" ] \
+        || die "${install_failure} failure leaked install staging files"
+    log "recovered from the ${install_failure} failure"
+done
+
+log "reinstalling successfully with the same origin certificate"
+install_failure=none
+trojan_passwd=integration-successful-install-password
+do_install > "$config_root/install-success.log" 2>&1
+wait_for_admin_api || die "successful reinstall left the API unavailable"
+verify_synthetic_traffic "$synthetic_target_records"
+admin_config=$(curl -fsS "${ADMIN_API}/config/")
+grep -q "$trojan_passwd" <<<"$admin_config" \
+    || die "successful reinstall did not activate the new password"
+[ -z "$(find "$binary_root" -name '*.new.*' -o -name '*.backup.*')" ] \
+    || die "successful reinstall leaked install staging files"
 log "resetting persisted traffic records through the admin API"
 curl -fsS --max-time 180 -X DELETE "${ADMIN_API}/trojan/traffic" >/dev/null \
     || die "traffic reset API failed"

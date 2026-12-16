@@ -674,80 +674,79 @@ PY
 )
 
 deploy_easytrojan_bundle() (
-    # Stage the complete runtime tree, then swap it as one unit. The caller is
-    # still running the old entry script, so this avoids a partially copied
-    # module set being observed by a concurrent invocation.
-    set -euo pipefail
-    bundle_root="$1" entry_stage="$2" dest="$3"
+    # do_update calls this function in an OR-list, where Bash ignores errexit.
+    # Check every operation explicitly, including the pre-swap copies.
+    local bundle_root="$1" entry_stage="$2" dest="$3"
     shift 3
-    parent="" stage="" backup="" old_dir="" target="" tmp="" idx=0 swapped=0 success=0
-    targets=() old_exists=()
-
-    parent=$(dirname "$SHARE_DIR")
-    mkdir -p "$parent"
-    stage=$(mktemp -d "${parent}/.easytrojan.new.XXXXXX")
-    backup="${parent}/.easytrojan.old.$$"
-    old_dir=$(mktemp -d)
-    targets=("$SCRIPT_BIN" "$SCRIPT_LEGACY")
+    local parent stage target module slot idx swapping=0 success=0
+    local -a slots=() targets=("$SCRIPT_BIN" "$SCRIPT_LEGACY")
     if [ -n "$dest" ] && [ "$dest" != "$SCRIPT_BIN" ] && [ "$dest" != "$SCRIPT_LEGACY" ]; then
         targets+=("$dest")
     fi
 
+    parent=$(dirname "$SHARE_DIR") || return 1
+    mkdir -p "$parent" || return 1
+    if command -v flock >/dev/null 2>&1; then
+        exec 8>"$parent/.easytrojan-update.lock" || return 1
+        flock -x 8 || return 1
+    fi
+    stage=$(mktemp -d "${parent}/.easytrojan.deploy.XXXXXX") || return 1
+
+    # shellcheck disable=SC2329  # invoked by the EXIT trap
     cleanup_bundle_deploy() {
-        if [ "$success" -ne 1 ] && [ "$swapped" -eq 1 ]; then
-            rm -rf -- "$SHARE_DIR"
-            if [ -e "$backup" ]; then
-                mv -- "$backup" "$SHARE_DIR"
+        local failed=0
+        if [ "$success" -ne 1 ] && [ "$swapping" -eq 1 ]; then
+            if [ ! -d "$stage/new" ]; then
+                mv -T -- "$SHARE_DIR" "$stage/new" || failed=1
             fi
-            idx=0
-            for target in "${targets[@]}"; do
-                if [ "${old_exists[$idx]}" -eq 1 ]; then
-                    cp -f -- "${old_dir}/${idx}" "$target"
-                    chmod 755 "$target"
+            if [ -e "$stage/old" ]; then
+                mv -T -- "$stage/old" "$SHARE_DIR" || failed=1
+            fi
+            for idx in "${!slots[@]}"; do
+                slot=${slots[$idx]}
+                [ -e "$slot/new" ] && continue
+                if [ -e "$slot/old" ] || [ -L "$slot/old" ]; then
+                    mv -fT -- "$slot/old" "${targets[$idx]}" || failed=1
                 else
-                    rm -f -- "$target"
+                    rm -f -- "${targets[$idx]}" || failed=1
                 fi
-                idx=$((idx + 1))
             done
         fi
-        rm -rf -- "$stage" "$old_dir"
-        if [ "$success" -eq 1 ] && [ -e "$backup" ]; then
-            rm -rf -- "$backup"
+        if [ "$failed" -ne 0 ]; then
+            printf 'Rollback incomplete. Recovery directories: %s\n' "$stage" "${slots[@]}" >&2
+            return 1
         fi
+        rm -rf -- "$stage" "${slots[@]}"
     }
     trap cleanup_bundle_deploy EXIT
 
-    for target in "${targets[@]}"; do
-        if [ -f "$target" ]; then
-            cp -f -- "$target" "${old_dir}/${idx}"
-            old_exists[$idx]=1
-        else
-            old_exists[$idx]=0
-        fi
-        idx=$((idx + 1))
-    done
-
-    mkdir -p "${stage}/lib"
+    mkdir -p "$stage/new/lib" || return 1
+    chmod 755 "$stage/new" "$stage/new/lib" || return 1
     for module in "$@"; do
-        cp -f -- "${bundle_root}/lib/${module}" "${stage}/lib/${module}"
-        chmod 644 "${stage}/lib/${module}"
+        cp -f -- "$bundle_root/lib/$module" "$stage/new/lib/$module" || return 1
+        chmod 644 "$stage/new/lib/$module" || return 1
     done
-    cp -f -- "${bundle_root}/hub_server.py" "${stage}/hub_server.py"
-    chmod 644 "${stage}/hub_server.py"
+    cp -f -- "$bundle_root/hub_server.py" "$stage/new/hub_server.py" || return 1
+    chmod 644 "$stage/new/hub_server.py" || return 1
 
-    if [ -e "$SHARE_DIR" ]; then
-        mv -- "$SHARE_DIR" "$backup"
-    fi
-    swapped=1
-    mv -- "$stage" "$SHARE_DIR"
-
-    idx=0
+    # Keep both versions on the destination filesystem for atomic renames.
     for target in "${targets[@]}"; do
-        tmp=$(mktemp "${target}.new.XXXXXX")
-        cp -f -- "$entry_stage" "$tmp"
-        chmod 755 "$tmp"
-        mv -f -- "$tmp" "$target"
-        idx=$((idx + 1))
+        slot=$(mktemp -d "${target}.deploy.XXXXXX") || return 1
+        slots+=("$slot")
+        if [ -f "$target" ] || [ -L "$target" ]; then
+            cp -a -- "$target" "$slot/old" || return 1
+        fi
+        cp -f -- "$entry_stage" "$slot/new" || return 1
+        chmod 755 "$slot/new" || return 1
+    done
+
+    swapping=1
+    if [ -e "$SHARE_DIR" ]; then
+        mv -T -- "$SHARE_DIR" "$stage/old" || return 1
+    fi
+    mv -T -- "$stage/new" "$SHARE_DIR" || return 1
+    for idx in "${!targets[@]}"; do
+        mv -fT -- "${slots[$idx]}/new" "${targets[$idx]}" || return 1
     done
     success=1
 )
@@ -837,7 +836,7 @@ do_update() {
             fi
 
             deploy_easytrojan_bundle "$bundle_root" "$entry_stage" "${dest:-}" "${_mods[@]}" \
-                || { rm -rf "$update_stage"; error "Failed to atomically activate the EasyTrojan bundle; previous files were restored"; }
+                || { rm -rf "$update_stage"; error "Failed to activate the EasyTrojan bundle"; }
             rm -rf "$update_stage"
             ok "Script updated -> re-executing with new version"
             local reexec_args=(update)
@@ -963,20 +962,13 @@ do_update() {
             fi
         fi
     fi
-    if hub_enabled && [ -f /usr/local/share/easytrojan/hub_server.py ]; then
-        if check_cmd python3; then
-            install_hub_binary
-            setup_hub_unit
-            systemctl restart "$HUB_UNIT" 2>/dev/null || true
-            ok "Hub runtime refreshed"
-            hub_sync_local_users || true
-        else
-            warn "Hub enabled but python3 missing; skip hub refresh"
-        fi
-    elif [ -f "${HUB_CLIENT_FILE:-${TROJAN_DIR}/hub-client.json}" ]; then
-        # Node previously joined a remote hub: re-publish local users after binary/script update
-        hub_sync_local_users || true
+    if hub_enabled; then
+        install_hub_binary
+        setup_hub_unit
+        restart_hub
+        ok "Hub runtime refreshed"
     fi
+    hub_sync_local_users || true
     exit 0
 }
 
@@ -1408,9 +1400,7 @@ do_user() {
             else
                 warn "Caddy is not running; Caddyfile updated. Start with: systemctl start caddy"
             fi
-            if hub_enabled; then
-                hub_sync_local_users || true
-            fi
+            hub_sync_local_users || true
             ok "User added ($(mask_secret "$trojan_passwd"))"
             echo -e "  Share : ${CYAN}$(build_share_link "$domain" "$trojan_passwd" "ws")${NC}"
             ;;
@@ -1533,9 +1523,7 @@ for u in json.load(sys.stdin):
             else
                 warn "Caddy is not running; passwd/Caddyfile updated only"
             fi
-            if hub_enabled; then
-                hub_remove_local_password "$trojan_passwd" || true
-            fi
+            hub_remove_local_password "$trojan_passwd" || true
             ok "User deleted ($(mask_secret "$trojan_passwd"))"
             ;;
         remark|rename)

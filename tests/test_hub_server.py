@@ -457,6 +457,53 @@ class HubStateTests(unittest.TestCase):
         self.assertEqual(2, len(nodes))
         self.assertEqual(2, len({node["id"] for node in nodes}))
 
+    def test_sync_reuses_each_id_once_and_reserves_exact_matches(self):
+        scope = {"domain": "example.com", "server": "example.com"}
+        for names in (("A", "B"), ("B", "A"), ("B", "C")):
+            with self.subTest(names=names):
+                hub.save_nodes([])
+                old = hub.upsert_node({**scope, "password": "shared", "name": "A"})
+                batch = [{"password": "shared", "name": name} for name in names]
+                synced = hub.sync_domain_nodes({**scope, "nodes": batch})
+                ids = {n["name"]: n["id"] for n in synced}
+                self.assertEqual(2, len(set(ids.values())))
+                self.assertEqual(old["id"], ids.get("A", ids["B"]))
+                again = hub.sync_domain_nodes({**scope, "nodes": batch[::-1]})
+                self.assertEqual(ids, {n["name"]: n["id"] for n in again})
+                self.assertTrue(hub.delete_node(ids["B"]))
+                self.assertEqual(set(names) - {"B"}, {n["name"] for n in hub.load_nodes()})
+
+    def test_sync_replaces_conflicting_explicit_ids(self):
+        old = hub.upsert_node({"domain": "other.example.com", "password": "other"})
+        scope = {"domain": "example.com", "server": "example.com"}
+        for nodes in (
+            [{"id": old["id"], "password": "one"}],
+            [{"id": "dup", "password": "one"}, {"id": "dup", "password": "two"}],
+        ):
+            synced = hub.sync_domain_nodes({**scope, "nodes": nodes})
+            stored = hub.load_nodes()
+            self.assertEqual(len(stored), len({node["id"] for node in stored}))
+            self.assertNotIn(old["id"], {node["id"] for node in synced})
+            self.assertEqual(old, next(node for node in stored if node["id"] == old["id"]))
+
+        before = hub.NODES_FILE.read_bytes()
+        with self.assertRaisesRegex(ValueError, "duplicate node id"):
+            hub.save_nodes([old, old])
+        self.assertEqual(before, hub.NODES_FILE.read_bytes())
+
+    def test_legacy_duplicate_ids_are_repaired_before_delete(self):
+        legacy = {"id": "old", "domain": "example.com", "password": "shared"}
+        nodes = [{**legacy, "name": name} for name in ("A", "B", "C")]
+        nodes.append({**legacy, "id": "other", "name": "D"})
+        hub.NODES_FILE.write_text(json.dumps({"nodes": nodes}), encoding="utf-8")
+        with mock.patch.object(hub, "new_node_id", side_effect=["old", "other", "new-b", "new-b", "new-c"]):
+            self.assertTrue(hub.delete_node("old"))
+        remaining = hub.load_nodes()
+        self.assertEqual(["B", "C", "D"], [n["name"] for n in remaining])
+        self.assertEqual(["new-b", "new-c", "other"], [n["id"] for n in remaining])
+        hub._nodes_cache_key = None
+        self.assertEqual(remaining, hub.load_nodes())
+
     def test_sync_scope_treats_legacy_missing_server_as_domain(self):
         hub.ensure_config()
         legacy = hub.upsert_node(
@@ -1175,7 +1222,9 @@ class HubInfrastructureTests(unittest.TestCase):
                     time.sleep(0.05)
                     mock_handle.assert_not_called()
                 finally:
+                    left.close()
                     right.close()
+                    server.server_close()
 
 
 if __name__ == "__main__":

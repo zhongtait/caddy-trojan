@@ -294,6 +294,7 @@ _generate_caddyfile() {
     # 'before file_server' is too late: after 9b4c7b0 SPA lives inside handle,
     # so WS upgrades hit file_server HTML (HTTP 200) and never Trojan.
     order trojan before handle
+    http_port ${http_port}
     https_port ${https_port}
     servers :${https_port} {
         # Browsers may use h2; Trojan WebSocket clients must offer http/1.1 only.

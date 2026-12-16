@@ -363,6 +363,8 @@ install_hub_binary() {
     ensure_python3_hub
 
     mkdir -p "$SHARE_DIR"
+    # Older updates left the root-owned runtime directory at mktemp's 0700.
+    chmod 755 "$SHARE_DIR"
     # Same-path cp fails on GNU coreutils and aborts under set -e (hub enable never finishes).
     if [ "$(readlink -f "$src" 2>/dev/null || printf '%s' "$src")" != "$(readlink -f "$dest" 2>/dev/null || printf '%s' "$dest")" ]; then
         cp -f "$src" "$dest"
@@ -383,7 +385,7 @@ for c in python3 python3.13 python3.12 python3.11 python3.10 python3.9; do
   fi
 done
 [ -n "$PY" ] || { echo "easytrojan-hub: python3 not found" >&2; exit 1; }
-exec "$PY" /usr/local/share/easytrojan/hub_server.py
+exec "$PY" "${EASYTROJAN_SHARE_DIR:-/usr/local/share/easytrojan}/hub_server.py"
 HUBWRAP
     chmod 755 "$HUB_BIN"
 }
@@ -409,8 +411,9 @@ ensure_hub_user() {
 }
 
 setup_hub_unit() {
+    local unit_file="${HUB_UNIT_FILE:-/etc/systemd/system/${HUB_UNIT}}"
     ensure_hub_user
-    cat > "/etc/systemd/system/${HUB_UNIT}" <<EOF
+    cat > "$unit_file" <<EOF
 [Unit]
 Description=EasyTrojan Node Hub
 After=network-online.target
@@ -423,6 +426,7 @@ Group=easytrojan-hub
 SupplementaryGroups=caddy
 Environment=EASYTROJAN_HUB_DIR=${HUB_DIR}
 Environment=EASYTROJAN_HUB_LISTEN=${HUB_LISTEN}
+Environment="EASYTROJAN_SHARE_DIR=${SHARE_DIR}"
 ExecStart=${HUB_BIN}
 Restart=on-failure
 RestartSec=2
@@ -489,6 +493,13 @@ wait_for_hub_api() {
     return 1
 }
 
+restart_hub() {
+    if ! systemctl restart "$HUB_UNIT" || ! wait_for_hub_api || ! systemctl is-active --quiet "$HUB_UNIT"; then
+        journalctl -u "$HUB_UNIT" -n 40 --no-pager 2>/dev/null || true
+        error "${HUB_UNIT} failed to start or respond at http://${HUB_LISTEN}/health"
+    fi
+}
+
 hub_register_local() {
     local domain reg_token passwd name_base name i=0 transport="ws" resp code body
     domain=$(read_installed_domain 2>/dev/null || true)
@@ -530,13 +541,8 @@ hub_register_local() {
 }
 # Best-effort: re-seed this host's passwd users into local hub and/or remote joined hub.
 hub_sync_local_users() {
-    local domain local_name
-    domain=$(read_installed_domain 2>/dev/null || true)
-    local_name=$(hub_read_local_name)
-    [ -n "$local_name" ] || local_name="$domain"
-    # Local hub process
     if hub_enabled && systemctl is-active --quiet "$HUB_UNIT" 2>/dev/null; then
-        hub_register_local "$local_name" || true
+        hub_register_local "$(hub_read_local_name)" || true
     fi
     # Remote hub membership (hub join)
     if [ -f "$(hub_client_file)" ]; then
@@ -668,22 +674,11 @@ EOF
             [ -n "$local_name" ] || local_name="$domain"
 
             hub_ensure_runtime
+            restart_hub
             touch "$HUB_ENABLED_FILE"
             chmod 600 "$HUB_ENABLED_FILE"
-            if ! systemctl restart "$HUB_UNIT"; then
-                journalctl -u "$HUB_UNIT" -n 40 --no-pager 2>/dev/null || true
-                error "Failed to start ${HUB_UNIT}. Check: journalctl -u ${HUB_UNIT} -n 50 --no-pager"
-            fi
-            if ! systemctl is-active --quiet "$HUB_UNIT"; then
-                journalctl -u "$HUB_UNIT" -n 40 --no-pager 2>/dev/null || true
-                error "Hub service is not active after restart (${HUB_UNIT})"
-            fi
             generate_caddyfile "$domain"
             reload_caddy
-            # Wait for hub HTTP before seeding local users (avoids race after restart)
-            if ! wait_for_hub_api; then
-                warn "Hub unit active but HTTP not ready; try: journalctl -u ${HUB_UNIT} -n 50 --no-pager"
-            fi
             hub_reregister_local_named "$local_name" || hub_register_local "$local_name" || true
 
             local reg_token sub_token

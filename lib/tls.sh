@@ -54,8 +54,7 @@ persist_tls_config() {
     fi
 }
 
-# Install origin cert/key into /etc/caddy/certs (or keep absolute paths if already under CADDY_DIR)
-install_origin_material() {
+validate_origin_material() {
     local src_cert="$1" src_key="$2"
     [ -n "$src_cert" ] && [ -f "$src_cert" ] || error "Origin certificate not found: ${src_cert:-<empty>}"
     [ -n "$src_key" ] && [ -f "$src_key" ] || error "Origin private key not found: ${src_key:-<empty>}"
@@ -74,10 +73,13 @@ install_origin_material() {
         | openssl dgst -sha256 | awk '{print $NF}')
     [ -n "$cert_pub" ] && [ "$cert_pub" = "$key_pub" ] \
         || error "Certificate and private key do not match"
+}
 
+copy_origin_material() {
+    local src_cert="$1" src_key="$2"
     mkdir -p "$ORIGIN_CERT_DIR"
-    cp -f "$src_cert" "$ORIGIN_CERT_DEFAULT"
-    cp -f "$src_key" "$ORIGIN_KEY_DEFAULT"
+    [ "$src_cert" -ef "$ORIGIN_CERT_DEFAULT" ] || cp -f -- "$src_cert" "$ORIGIN_CERT_DEFAULT"
+    [ "$src_key" -ef "$ORIGIN_KEY_DEFAULT" ] || cp -f -- "$src_key" "$ORIGIN_KEY_DEFAULT"
     chown root:caddy "$ORIGIN_CERT_DEFAULT" "$ORIGIN_KEY_DEFAULT"
     chmod 640 "$ORIGIN_CERT_DEFAULT" "$ORIGIN_KEY_DEFAULT"
     chmod 700 "$ORIGIN_CERT_DIR"
@@ -85,6 +87,11 @@ install_origin_material() {
     chmod 750 "$ORIGIN_CERT_DIR"
 
     ok "Origin certificate installed at $ORIGIN_CERT_DEFAULT"
+}
+
+install_origin_material() {
+    validate_origin_material "$@"
+    copy_origin_material "$@"
 }
 
 tls_directive_line() {

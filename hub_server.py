@@ -240,6 +240,24 @@ def _load_nodes_unlocked() -> list[dict]:
             _validate_node(node)
         except ValueError as exc:
             raise DataStoreError(f"invalid node entry {index}: {NODES_FILE}") from exc
+    # Older syncs could assign the same id to several names. Retain the first
+    # assignment and persist repairs before any id-based rename or deletion.
+    reserved_ids = {node["id"] for node in nodes}
+    seen_ids = set()
+    repaired_ids = False
+    for node in nodes:
+        if node["id"] in seen_ids:
+            while True:
+                candidate = new_node_id()
+                if candidate not in reserved_ids:
+                    node["id"] = candidate
+                    reserved_ids.add(candidate)
+                    repaired_ids = True
+                    break
+        seen_ids.add(node["id"])
+    if repaired_ids:
+        _save_nodes_unlocked(nodes)
+        return nodes
     _nodes_cache = [dict(n) for n in nodes]
     _nodes_cache_key = key
     return [dict(n) for n in nodes]
@@ -254,6 +272,8 @@ def _save_nodes_unlocked(nodes: list[dict]) -> None:
             _validate_node(node)
         except ValueError as exc:
             raise DataStoreError(f"invalid node entry {index}") from exc
+    if len({node["id"] for node in nodes}) != len(nodes):
+        raise ValueError("duplicate node id")
     _save_json(NODES_FILE, {"nodes": nodes, "updated_at": _now()})
     # Refresh the cache from the just-written state (os.replace gives a new inode,
     # so reads after this see a fresh key and the next read is a cache hit).
@@ -529,7 +549,11 @@ def sync_domain_nodes(payload: dict) -> list[dict]:
         for node in incoming:
             old = by_identity.get((node["password"], node["name"]))
             if old is None and len(by_password.get(node["password"], [])) == 1:
-                old = by_password[node["password"]][0]
+                # Reserve exact matches even when they occur later in the batch.
+                # A rename may consume an unmatched previous id only once.
+                candidate = by_password.pop(node["password"])[0]
+                if (candidate["password"], candidate.get("name")) not in identities:
+                    old = candidate
             if old is not None:
                 node["id"] = old.get("id") or node["id"]
                 node["created_at"] = old.get("created_at") or now
@@ -538,7 +562,7 @@ def sync_domain_nodes(payload: dict) -> list[dict]:
             # A caller may replay a node ID from another sync scope. IDs are
             # global management keys, so never let one batch create duplicates
             # that would make delete-by-ID affect multiple nodes.
-            if node["id"] in used_ids:
+            while node["id"] in used_ids:
                 node["id"] = new_node_id()
             used_ids.add(node["id"])
             keep.append(node)

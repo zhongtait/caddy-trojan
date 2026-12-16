@@ -161,7 +161,10 @@ if ! bash -c '
   set -euo pipefail
   SHARE_DIR="$1/share" SCRIPT_BIN="$1/bin/easytrojan" SCRIPT_LEGACY="$1/bin/easytrojan.sh"
   . lib/manage.sh
+  umask 077
   deploy_easytrojan_bundle "$1/bundle" "$1/bundle/easytrojan.sh" "" common.sh
+  [ "$(stat -c %a "$SHARE_DIR")" = 755 ]
+  [ "$(stat -c %a "$SHARE_DIR/hub_server.py")" = 644 ]
   grep -qx "new-module" "$1/share/lib/common.sh"
   grep -qx "new-hub" "$1/share/hub_server.py"
   grep -qx "new-entry" "$1/bin/easytrojan"
@@ -176,7 +179,7 @@ if bash -c '
   set -euo pipefail
   SHARE_DIR="$1/share" SCRIPT_BIN="$1/bin/easytrojan" SCRIPT_LEGACY="$1/bin/easytrojan.sh"
   . lib/manage.sh
-  deploy_easytrojan_bundle "$1/bundle" "$1/missing-entry" "" common.sh
+  deploy_easytrojan_bundle "$1/bundle" "$1/missing-entry" "" common.sh || exit 1
 ' _ "$deploy_test_root" >/dev/null 2>&1; then
   rm -rf "$deploy_test_root"
   fail "failed bundle activation unexpectedly succeeded"
@@ -185,8 +188,138 @@ grep -qx "old-module" "${deploy_test_root}/share/lib/common.sh" \
   || { rm -rf "$deploy_test_root"; fail "failed bundle activation did not restore modules"; }
 grep -qx "old-entry" "${deploy_test_root}/bin/easytrojan" \
   || { rm -rf "$deploy_test_root"; fail "failed bundle activation did not restore entry"; }
+if ! bash -c '
+  set -euo pipefail
+  SHARE_DIR="$1/share" SCRIPT_BIN="$1/bin/easytrojan" SCRIPT_LEGACY="$1/bin/easytrojan.sh"
+  . lib/manage.sh
+  printf "old-legacy\n" > "$SCRIPT_LEGACY"
+  printf "old-hub\n" > "$SHARE_DIR/hub_server.py"
+  mv() {
+    if [ "${!#}" = "$SCRIPT_LEGACY" ] && [ "$fail_once" = 0 ]; then
+      grep -qx new-entry "$SCRIPT_BIN" && touch "$SHARE_DIR/../first-entry-swapped"
+      fail_once=1
+      return 1
+    fi
+    command mv "$@"
+  }
+  fail_once=0
+  rc=0
+  deploy_easytrojan_bundle "$1/bundle" "$1/bundle/easytrojan.sh" "" common.sh || rc=$?
+  [ "$rc" -ne 0 ] && [ -e "$1/first-entry-swapped" ] || exit 1
+  grep -qx old-module "$SHARE_DIR/lib/common.sh"
+  grep -qx old-hub "$SHARE_DIR/hub_server.py"
+  grep -qx old-entry "$SCRIPT_BIN"
+  grep -qx old-legacy "$SCRIPT_LEGACY"
+  [ -z "$(find "$1" -name "*.deploy.*" -print -quit)" ]
+' _ "$deploy_test_root"; then
+  rm -rf "$deploy_test_root"
+  fail "partial script activation did not restore the old module tree and entry points"
+fi
 rm -rf "$deploy_test_root"
 pass "script bundle activation is atomic and rollback-safe"
+
+info "failed install preflight leaves the active Caddy process running"
+install_test_root=$(mktemp -d)
+touch "${install_test_root}/calls"
+if bash -c '
+  set -euo pipefail
+  CADDYFILE="$1/Caddyfile"
+  DOMAIN_FILE="$1/domain.txt"
+  PASSWD_FILE="$1/passwd.txt"
+  CADDY_UNIT_FILE="$1/caddy.service"
+  . lib/install.sh
+  calls="$1/calls"
+  require_root() { :; }
+  ensure_install_dependencies() { :; }
+  prompt_password() { trojan_passwd=password; }
+  check_cmd() { return 1; }
+  systemctl() { printf "%s\n" "$*" >> "$calls"; [ "$1" = is-active ]; }
+  prompt_domain() { echo validate-domain >> "$calls"; error "invalid domain"; }
+  error() { printf "%s\n" "$*" >&2; exit 1; }
+  do_install
+' _ "$install_test_root" >/dev/null 2>&1; then
+  rm -rf "$install_test_root"
+  fail "invalid install preflight unexpectedly succeeded"
+fi
+if [ "$(cat "${install_test_root}/calls")" != validate-domain ]; then
+  rm -rf "$install_test_root"
+  fail "install stopped Caddy before validating its arguments"
+fi
+rm -rf "$install_test_root"
+pass "install validates domain before stopping Caddy"
+
+info "joined remote Hub follows user add/delete updates"
+remote_hub_test_root=$(mktemp -d)
+if ! bash -c '
+  set -euo pipefail
+  root=$1
+  . lib/common.sh
+  . lib/caddy.sh
+  . lib/manage.sh
+  . lib/hub.sh
+  TROJAN_DIR="$root/trojan"
+  PASSWD_FILE="$TROJAN_DIR/passwd.txt"
+  HUB_CLIENT_FILE="$TROJAN_DIR/hub-client.json"
+  HUB_ENABLED_FILE="$TROJAN_DIR/hub/enabled"
+  CADDYFILE="$root/Caddyfile"
+  CYAN="" NC=""
+  mkdir -p "$TROJAN_DIR"
+  echo old-password > "$PASSWD_FILE"
+  echo "{\"url\":\"https://hub.example.com\",\"token\":\"test\"}" > "$HUB_CLIENT_FILE"
+  hub_sync_domain() { echo "sync $1 $4 $(wc -l < "$PASSWD_FILE")" >> "$root/calls"; }
+  hub_unregister_password() { echo "delete $1 $3 $4" >> "$root/calls"; }
+  read_installed_domain() { echo node.example.com; }
+  check_cmd() { return 0; }
+  require_root() { :; }
+  chown() { :; }
+  delete_user_remark() { :; }
+  generate_caddyfile() { :; }
+  systemctl() { return 1; }
+  info() { :; }
+  warn() { :; }
+  ok() { :; }
+  build_share_link() { echo link; }
+  do_user add --password new-password
+  [ "$(cat "$root/calls")" = "sync https://hub.example.com node.example.com 2" ]
+  do_user del --password old-password
+  [ "$(cat "$PASSWD_FILE")" = new-password ]
+  [ "$(tail -1 "$root/calls")" = "delete https://hub.example.com node.example.com old-password" ]
+' _ "$remote_hub_test_root" >/dev/null; then
+  rm -rf "$remote_hub_test_root"
+  fail "user add/delete did not update a joined remote Hub"
+fi
+rm -rf "$remote_hub_test_root"
+pass "user add/delete notify a joined remote Hub"
+
+info "Hub wrapper reads its versioned runtime directory"
+hub_test_root=$(mktemp -d)
+mkdir -p "${hub_test_root}/source" "${hub_test_root}/systemd"
+mkdir -m 700 "${hub_test_root}/runtime"
+cp hub_server.py "${hub_test_root}/source/hub_server.py"
+if ! bash -c '
+  set -euo pipefail
+  SHARE_DIR="$1/runtime"
+  EASYTROJAN_ROOT="$1/source"
+  HUB_BIN="$1/hub"
+  HUB_DIR="$1/state"
+  HUB_UNIT=hub.service
+  HUB_UNIT_FILE="$1/systemd/hub.service"
+  HUB_LISTEN=127.0.0.1:2099
+  . lib/hub.sh
+  ensure_python3_hub() { :; }
+  ensure_hub_user() { :; }
+  systemctl() { :; }
+  install_hub_binary
+  setup_hub_unit
+  [ "$(stat -c %a "$SHARE_DIR")" = 755 ]
+  grep -Fq "EASYTROJAN_SHARE_DIR=$SHARE_DIR" "$HUB_UNIT_FILE"
+  grep -Fq "exec \"\$PY\" \"\${EASYTROJAN_SHARE_DIR:-/usr/local/share/easytrojan}/hub_server.py\"" "$HUB_BIN"
+' _ "$hub_test_root" >/dev/null; then
+  rm -rf "$hub_test_root"
+  fail "Hub runtime unit does not use the readable, versioned runtime directory"
+fi
+rm -rf "$hub_test_root"
+pass "Hub runtime directory permissions and wrapper path are configured"
 
 info "signed release is the default update source"
 if ! bash -c '
@@ -562,6 +695,7 @@ if ! bash -c '
     generate_caddyfile example.com
   [ ! -e "${CADDY_DATA_DIR}/trojan" ]
   grep -q "^example.com:18443" "$CADDYFILE"
+  grep -qx "    http_port 18080" "$CADDYFILE"
   grep -q "https_port 18443" "$CADDYFILE"
   grep -q "admin 127.0.0.1:20191" "$CADDYFILE"
   ! grep -q "^:18443, example.com" "$CADDYFILE"
