@@ -351,6 +351,26 @@ class HubStateTests(unittest.TestCase):
         hub.upsert_node({"domain": "example.com", "password": "secret-pass", "name": "b"})
         self.assertEqual({"a", "b"}, {n["name"] for n in hub.load_nodes()})
 
+    def test_subscription_encoding_does_not_block_or_recache_after_sync(self):
+        hub.save_nodes([])
+        encode = hub._encode_subscription
+        updated = threading.Event()
+
+        def update():
+            hub.upsert_node({"domain": "new.example.com", "password": "test-only"})
+            updated.set()
+
+        def encode_during_update(nodes, server, port):
+            writer = threading.Thread(target=update)
+            writer.start()
+            self.assertTrue(updated.wait(3))
+            writer.join()
+            return encode(nodes, server, port)
+
+        with mock.patch.object(hub, "_encode_subscription", side_effect=encode_during_update):
+            self.assertEqual(hub.subscription_body(), b"")
+        self.assertIn(b"new.example.com", base64.b64decode(hub.subscription_body()))
+
     def test_subscription_body_is_base64_of_links(self):
         hub.ensure_config()
         hub.upsert_node({"domain": "hk.example.com", "password": "secret-pass"})

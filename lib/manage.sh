@@ -250,7 +250,7 @@ for item in json.load(open(sys.argv[1], encoding="utf-8")):
     if k:
         print(f"{k}\t{total}")
 PY
-)
+) || error "Invalid traffic response during quota check"
             local -a active_passwords=()
             while IFS= read -r line || [ -n "$line" ]; do
                 [ -n "$line" ] && active_passwords+=("$line")
@@ -301,13 +301,14 @@ PY
             local RESET_CALENDAR="" PRUNE_DAYS=0 MAX_TARGETS_PER_USER=0 ENFORCE_QUOTA=0
             # shellcheck disable=SC1090
             . "$sconf"
+            local maintenance_status=0
             if [ "${PRUNE_DAYS:-0}" -gt 0 ] || [ "${MAX_TARGETS_PER_USER:-0}" -gt 0 ]; then
-                (do_traffic prune --yes --days "${PRUNE_DAYS:-0}" --max-per-user "${MAX_TARGETS_PER_USER:-0}") || true
+                do_traffic prune --yes --days "${PRUNE_DAYS:-0}" --max-per-user "${MAX_TARGETS_PER_USER:-0}" || maintenance_status=1
             fi
             if [ "${ENFORCE_QUOTA:-0}" = "1" ]; then
-                (do_traffic enforce-quota) || true
+                do_traffic enforce-quota || maintenance_status=1
             fi
-            exit 0
+            exit "$maintenance_status"
             ;;
         schedule)
             shift
@@ -502,12 +503,17 @@ EOF
     [ -z "$filter_key" ] || curl_args+=(--data-urlencode "key=${filter_key}")
     [ -z "$filter_ip" ] || curl_args+=(--data-urlencode "ip=${filter_ip}")
     [ -z "$filter_target" ] || curl_args+=(--data-urlencode "target=${filter_target}")
-    if [ "$flat_mode" = "1" ] || [ "$json" = "1" ]; then
-        if [ "$sort_by" != "client" ]; then
-            curl_args+=(--data-urlencode "sort=${sort_by}")
-            [ "$offset" -eq 0 ] || curl_args+=(--data-urlencode "offset=${offset}")
-            [ "$limit" -eq 0 ] || curl_args+=(--data-urlencode "limit=${limit}")
-        fi
+    # Without Python the command returns raw API rows, just like --json.
+    local raw_output=$json
+    if ! check_cmd python3; then
+        raw_output=1
+        [ "$sort_by" != client ] || sort_by=key
+    fi
+    if [ "$sort_by" != client ] && { [ "$flat_mode" = 1 ] || [ "$raw_output" = 1 ]; }; then
+        curl_args+=(--data-urlencode "sort=${sort_by}")
+        [ "$offset" -eq 0 ] || curl_args+=(--data-urlencode "offset=${offset}")
+        [ "$limit" -eq 0 ] || curl_args+=(--data-urlencode "limit=${limit}")
+        offset=0
     fi
     tmp=$(mktemp)
     trap 'rm -f -- "${tmp:-}"' EXIT
@@ -515,11 +521,11 @@ EOF
         error "Traffic API unavailable. Update/restart Caddy, then retry: easytrojan traffic"
         return 1
     fi
-    if [ "$json" = "1" ] || ! check_cmd python3; then
+    if [ "$raw_output" = 1 ] && [ "$sort_by" != client ]; then
         cat "$tmp"
         return 0
     fi
-    python3 - "$tmp" "$PASSWD_FILE" "$REMARKS_DIR" "$sort_by" "$limit" "$show_password" "$flat_mode" <<'PY'
+    python3 - "$tmp" "$PASSWD_FILE" "$REMARKS_DIR" "$sort_by" "$limit" "$show_password" "$flat_mode" "$offset" "$json" <<'PY'
 import hashlib
 import json
 import sys
@@ -531,6 +537,9 @@ sort_by = sys.argv[4] if len(sys.argv) > 4 else "total"
 limit = int(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5].isdigit() else 0
 show_password = (sys.argv[6] == "1") if len(sys.argv) > 6 else False
 flat_mode = (sys.argv[7] == "1") if len(sys.argv) > 7 else False
+offset = int(sys.argv[8])
+page = slice(offset, offset + limit if limit else None)
+json_output = sys.argv[9] == "1"
 
 user_map = {}
 try:
@@ -575,6 +584,24 @@ def size(val):
             return f"{val:.1f} {unit}"
         val /= 1024
 
+def client_name(key):
+    info = user_map.get(key)
+    if not info:
+        return f"Client {key[:16]}"
+    idx, password, comment = info
+    label = f"User #{idx}"
+    if comment:
+        label += f": {comment}"
+    return f"{label} ({mask(password)})"
+
+if json_output:
+    # Only --sort client needs local labels. Preserve the API row schema.
+    names = {key: client_name(key).lower() for key in {r.get("key", "") for r in rows}}
+    rows.sort(key=lambda row: (names[row.get("key", "")],
+                               -int(row.get("up", 0)) - int(row.get("down", 0))))
+    print(json.dumps(rows[page]))
+    sys.exit(0)
+
 clients = {}
 for r in rows:
     k = r.get("key", "")
@@ -583,16 +610,7 @@ for r in rows:
     r["total_int"] = r["up_int"] + r["down_int"]
     r["ip_str"] = r.get("ip", "") or "-"
     if k not in clients:
-        info = user_map.get(k)
-        if info:
-            u_idx, u_pwd, u_comment = info
-            if u_comment:
-                name = f"User #{u_idx}: {u_comment} ({mask(u_pwd)})"
-            else:
-                name = f"User #{u_idx} ({mask(u_pwd)})"
-        else:
-            name = f"Client {k[:16]}"
-        clients[k] = {"name": name, "rows": [], "up": 0, "down": 0, "total": 0}
+        clients[k] = {"name": client_name(k), "rows": [], "up": 0, "down": 0, "total": 0}
     clients[k]["rows"].append(r)
     clients[k]["up"] += r["up_int"]
     clients[k]["down"] += r["down_int"]
@@ -626,8 +644,7 @@ if flat_mode:
         all_rows.sort(key=lambda r: r["ip_str"])
     elif sort_by == "client":
         all_rows.sort(key=lambda r: (r["client_name"].lower(), -r["total_int"]))
-    if limit > 0:
-        all_rows = all_rows[:limit]
+    all_rows = all_rows[page]
     print(f"{'USER / CLIENT':24} {'CLIENT IP':18} {'TARGET':38} {'UP':>11} {'DOWN':>11} {'TOTAL':>11}")
     for r in all_rows:
         print(f"{r['client_name'][:24]:24} {r['ip_str'][:18]:18} {r.get('target', '')[:38]:38} {size(r['up_int']):>11} {size(r['down_int']):>11} {size(r['total_int']):>11}")
@@ -643,7 +660,7 @@ else:
         sorted_clients.sort(key=lambda c: c["down"], reverse=True)
     elif sort_by == "total":
         sorted_clients.sort(key=lambda c: c["total"], reverse=True)
-    display_clients = sorted_clients[:limit] if limit > 0 else sorted_clients
+    display_clients = sorted_clients[page]
     for c in display_clients:
         if sort_by == "total":
             c["rows"].sort(key=lambda r: r["total_int"], reverse=True)

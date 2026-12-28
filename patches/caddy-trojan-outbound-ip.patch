@@ -667,12 +667,14 @@ index 0000000..abc2a90
 +	}
 +}
 diff --git a/app/upstream.go b/app/upstream.go
-index 732c54a..ec6a6f0 100644
+index 732c54a..12d5f9b 100644
 --- a/app/upstream.go
 +++ b/app/upstream.go
-@@ -2,10 +2,15 @@ package app
+@@ -1,11 +1,17 @@
+ package app
  
  import (
++	"bytes"
  	"context"
 +	"encoding/hex"
  	"encoding/json"
@@ -686,7 +688,7 @@ index 732c54a..ec6a6f0 100644
  
  	"github.com/caddyserver/caddy/v2"
  	"github.com/caddyserver/certmagic"
-@@ -21,8 +26,48 @@ func init() {
+@@ -21,8 +27,47 @@ func init() {
  }
  
  type Traffic struct {
@@ -729,28 +731,28 @@ index 732c54a..ec6a6f0 100644
 +}
 +
 +func splitTargetKey(raw string) (ip, target string) {
-+	if strings.Contains(raw, "/") {
-+		parts := strings.SplitN(raw, "/", 2)
-+		return parts[0], parts[1]
++	if ip, target, found := strings.Cut(raw, "/"); found {
++		return ip, target
 +	}
 +	return "", raw
  }
  
  type Upstream interface {
-@@ -39,25 +84,55 @@ const (
+@@ -39,25 +84,57 @@ const (
  	TaskAdd TaskType = iota
  	TaskDelete
  	TaskConsume
 +	TaskConsumeTarget
 +	TaskResetTraffic
 +	TaskPruneTargets
-+)
-+
-+const (
-+	memoryUpstreamQueueSize     = 256
-+	memoryUpstreamFlushInterval = time.Second
  )
  
++const (
++	memoryUpstreamQueueSize     = 256
++	memoryUpstreamBatchSize     = 512
++	memoryUpstreamFlushInterval = time.Second
++)
++
 +var errMemoryUpstreamClosed = errors.New("memory upstream is closed")
 +
 +type pendingTargetKey struct {
@@ -762,10 +764,8 @@ index 732c54a..ec6a6f0 100644
  type Task struct {
  	Type  TaskType
  	Value struct {
--		Password string
--		Key      string
-+		Password   string
-+		Key        string
+ 		Password string
+ 		Key      string
  		Traffic
 +		IP         string
 +		Target     string
@@ -795,11 +795,12 @@ index 732c54a..ec6a6f0 100644
 +	persistMu      sync.RWMutex
 +	closed         bool
 +	worker         sync.WaitGroup
++	flushErr       error
 +	logger         *zap.Logger
  }
  
  func (*MemoryUpstream) CaddyModule() caddy.ModuleInfo {
-@@ -69,9 +144,12 @@ func (*MemoryUpstream) CaddyModule() caddy.ModuleInfo {
+@@ -69,9 +146,12 @@ func (*MemoryUpstream) CaddyModule() caddy.ModuleInfo {
  
  func (u *MemoryUpstream) Provision(ctx caddy.Context) error {
  	u.mm = make(map[string]Traffic)
@@ -813,7 +814,7 @@ index 732c54a..ec6a6f0 100644
  		return nil
  	}
  
-@@ -85,36 +163,164 @@ func (u *MemoryUpstream) Provision(ctx caddy.Context) error {
+@@ -85,60 +165,228 @@ func (u *MemoryUpstream) Provision(ctx caddy.Context) error {
  		u.AddKey(k)
  		u.Consume(k, nr, nw)
  	})
@@ -849,18 +850,7 @@ index 732c54a..ec6a6f0 100644
 -			t, ok := <-ch
 -			if !ok {
 -				break
-+			select {
-+			case t, ok := <-ch:
-+				if !ok {
-+					u.flushPending(up)
-+					return
-+				}
-+				u.executeTask(up, t)
-+			case <-flushCh:
-+				u.flushPending(up)
-+			case <-ticker.C:
-+				u.flushPending(up)
- 			}
+-			}
 -			switch t.Type {
 -			case TaskAdd:
 -				up.Add(t.Value.Password)
@@ -869,59 +859,121 @@ index 732c54a..ec6a6f0 100644
 -			case TaskConsume:
 -				up.Consume(t.Value.Key, t.Value.Up, t.Value.Down)
 -			default:
-+		}
-+	}(u.up, u.ch, u.flushCh)
-+}
-+
-+func (u *MemoryUpstream) executeTask(up Upstream, t Task) {
-+	var err error
-+	switch t.Type {
-+	case TaskAdd:
-+		err = up.Add(t.Value.Password)
-+	case TaskDelete:
-+		err = up.Delete(t.Value.Password)
-+	case TaskConsume:
-+		err = up.Consume(t.Value.Key, t.Value.Up, t.Value.Down)
-+	case TaskConsumeTarget:
-+		if targets, ok := up.(TargetUpstream); ok {
-+			err = targets.ConsumeTarget(t.Value.Key, t.Value.IP, t.Value.Target, t.Value.Up, t.Value.Down)
-+		}
-+	case TaskResetTraffic:
-+		if resetter, ok := up.(TrafficResetter); ok {
-+			err = resetter.ResetTraffic(t.Value.Key)
-+		}
-+	case TaskPruneTargets:
-+		if pruner, ok := up.(TrafficPruner); ok {
-+			var pruned int
-+			pruned, err = pruner.PruneTargets(t.Value.MaxAge, t.Value.MaxPerUser)
-+			if t.Pruned != nil {
-+				*t.Pruned = pruned
++			select {
++			case t, ok := <-ch:
++				if !ok {
++					for attempt := 0; attempt < 3; attempt++ {
++						if attempt > 0 {
++							time.Sleep(time.Duration(attempt) * 100 * time.Millisecond)
++						}
++						u.flushErr = u.flushPending(up)
++						if u.flushErr == nil {
++							break
++						}
++					}
++					return
++				}
++				t.Done <- u.executeTask(up, t)
++			case <-flushCh:
++				u.flushPending(up)
++			case <-ticker.C:
++				u.flushPending(up)
  			}
  		}
 -	}(u.up, u.ch)
-+	default:
-+	}
-+	if t.Done != nil {
-+		t.Done <- err
-+		close(t.Done)
-+	} else if err != nil && u.logger != nil {
-+		u.logger.Error("persisting Trojan upstream state", zap.Error(err))
-+	}
++	}(u.up, u.ch, u.flushCh)
 +}
  
--	return nil
-+func (u *MemoryUpstream) flushPending(up Upstream) {
++// Run management changes in the same order as storage writes. In-memory
++// instances call this directly without a persistence worker.
++func (u *MemoryUpstream) executeTask(up Upstream, t Task) error {
++	switch t.Type {
++	case TaskAdd:
++		if up != nil {
++			if err := up.Add(t.Value.Password); err != nil {
++				return err
++			}
++		}
++		u.AddKey(t.Value.Key)
++	case TaskDelete:
++		if up != nil {
++			if err := up.Delete(t.Value.Password); err != nil {
++				return err
++			}
++		}
++		u.removeUser(t.Value.Key)
++	case TaskResetTraffic:
++		if up != nil {
++			return u.resetTraffic(up, t.Value.Key)
++		}
++		u.mu.Lock()
++		u.clearTraffic(t.Value.Key)
++		u.mu.Unlock()
++	case TaskPruneTargets:
++		age, limit := t.Value.MaxAge, t.Value.MaxPerUser
++		if pruner, ok := up.(TrafficPruner); ok {
++			if err := u.flushPending(up); err != nil {
++				return err
++			}
++			count, err := pruner.PruneTargets(age, limit)
++			if err != nil {
++				return err
++			}
++			*t.Pruned = count
++		}
++		*t.Pruned = max(*t.Pruned, u.pruneMemory(age, limit))
++	default:
++		return errors.New("unsupported management task")
++	}
+ 	return nil
+ }
+ 
+-func (u *MemoryUpstream) Cleanup() error {
+-	if u.ch == nil {
+-		return nil
++func mergeTraffic(dst, delta Traffic) Traffic {
++	dst.Up += delta.Up
++	dst.Down += delta.Down
++	dst.UpdatedAt = max(dst.UpdatedAt, delta.UpdatedAt)
++	return dst
++}
++
++func (u *MemoryUpstream) takePending() (map[string]Traffic, map[pendingTargetKey]Traffic) {
 +	u.mu.Lock()
 +	users := u.pendingUsers
 +	targets := u.pendingTargets
 +	if len(users) > 0 {
 +		u.pendingUsers = make(map[string]Traffic)
-+	}
++	} else {
++		users = nil
+ 	}
+-	close(u.ch)
+-	return nil
 +	if len(targets) > 0 {
 +		u.pendingTargets = make(map[pendingTargetKey]Traffic)
++	} else {
++		targets = nil
 +	}
 +	u.mu.Unlock()
-+
++	return users, targets
+ }
+ 
+-func (u *MemoryUpstream) Add(s string) error {
+-	b := [trojan.HeaderLen]byte{}
+-	trojan.GenKey(s, b[:])
++// Retry only failed deltas on the next tick, merging concurrent updates.
++func (u *MemoryUpstream) flushPending(up Upstream) error {
++	users, targets := u.takePending()
++	var firstErr error
++	var once sync.Once
++	failed := func(err error) {
++		once.Do(func() {
++			firstErr = err
++			if u.logger != nil {
++				u.logger.Error("persisting Trojan traffic", zap.Error(err))
++			}
++		})
++	}
 +	if len(users) > 0 {
 +		userKeys := make([]string, 0, len(users))
 +		for k := range users {
@@ -930,8 +982,11 @@ index 732c54a..ec6a6f0 100644
 +		runTargetWorkers(len(userKeys), func(index int) {
 +			k := userKeys[index]
 +			delta := users[k]
-+			if err := up.Consume(k, delta.Up, delta.Down); err != nil && u.logger != nil {
-+				u.logger.Error("persisting Trojan user traffic", zap.Error(err))
++			if err := up.Consume(k, delta.Up, delta.Down); err != nil {
++				failed(err)
++				u.mu.Lock()
++				u.pendingUsers[k] = mergeTraffic(u.pendingUsers[k], delta)
++				u.mu.Unlock()
 +			}
 +		})
 +	}
@@ -944,27 +999,30 @@ index 732c54a..ec6a6f0 100644
 +			runTargetWorkers(len(targetKeys), func(index int) {
 +				tk := targetKeys[index]
 +				delta := targets[tk]
-+				if err := targetUp.ConsumeTarget(tk.key, tk.ip, tk.target, delta.Up, delta.Down); err != nil && u.logger != nil {
-+					u.logger.Error("persisting Trojan target traffic", zap.Error(err))
++				if err := targetUp.ConsumeTarget(tk.key, tk.ip, tk.target, delta.Up, delta.Down); err != nil {
++					failed(err)
++					u.mu.Lock()
++					u.pendingTargets[tk] = mergeTraffic(u.pendingTargets[tk], delta)
++					u.mu.Unlock()
 +				}
 +			})
 +		}
 +	}
++	return firstErr
 +}
-+
+ 
+-	u.AddKey(string(b[:]))
 +func (u *MemoryUpstream) notifyFlush() {
-+	if u.flushCh == nil {
++	if u.flushCh == nil || len(u.pendingUsers)+len(u.pendingTargets) != memoryUpstreamBatchSize {
 +		return
 +	}
 +	select {
 +	case u.flushCh <- struct{}{}:
 +	default:
 +	}
- }
++}
  
- func (u *MemoryUpstream) Cleanup() error {
--	if u.ch == nil {
--		return nil
++func (u *MemoryUpstream) Cleanup() error {
 +	u.persistMu.Lock()
 +	u.mu.Lock()
 +	if !u.closed {
@@ -972,48 +1030,38 @@ index 732c54a..ec6a6f0 100644
 +		if u.ch != nil {
 +			close(u.ch)
 +		}
- 	}
--	close(u.ch)
++	}
 +	u.mu.Unlock()
 +	u.persistMu.Unlock()
 +	u.worker.Wait()
-+	return nil
++	return u.flushErr
 +}
 +
-+func (u *MemoryUpstream) persistAndApply(task Task, apply func()) error {
++func (u *MemoryUpstream) submit(task Task) error {
 +	u.persistMu.RLock()
 +	defer u.persistMu.RUnlock()
 +	if u.closed {
 +		return errMemoryUpstreamClosed
 +	}
-+	if u.up != nil {
-+		task.Done = make(chan error, 1)
-+		u.ch <- task
-+		if err := <-task.Done; err != nil {
-+			return err
-+		}
-+	}
-+	apply()
- 	return nil
- }
- 
-@@ -122,23 +328,17 @@ func (u *MemoryUpstream) Add(s string) error {
- 	b := [trojan.HeaderLen]byte{}
- 	trojan.GenKey(s, b[:])
- 
--	u.AddKey(string(b[:]))
--
--	if u.up == nil {
+ 	if u.up == nil {
 -		return nil
--	}
--
++		return u.executeTask(nil, task)
+ 	}
++	task.Done = make(chan error, 1)
++	u.ch <- task
++	return <-task.Done
++}
++
++func (u *MemoryUpstream) Add(s string) error {
++	b := [trojan.HeaderLen]byte{}
++	trojan.GenKey(s, b[:])
+ 
  	t := Task{Type: TaskAdd}
  	t.Value.Password = s
 -	u.ch <- t
 -	return nil
-+	return u.persistAndApply(t, func() {
-+		u.AddKey(string(b[:]))
-+	})
++	t.Value.Key = string(b[:])
++	return u.submit(t)
  }
  
  func (u *MemoryUpstream) AddKey(key string) {
@@ -1026,31 +1074,31 @@ index 732c54a..ec6a6f0 100644
  	}
  	u.mu.Unlock()
  }
-@@ -147,17 +347,174 @@ func (u *MemoryUpstream) Delete(s string) error {
+@@ -147,17 +395,163 @@ func (u *MemoryUpstream) Delete(s string) error {
  	b := [trojan.HeaderLen]byte{}
  	trojan.GenKey(s, b[:])
  	key := x.ByteSliceToString(b[:])
 +	t := Task{Type: TaskDelete}
 +	t.Value.Password = s
-+	u.mu.Lock()
++	t.Value.Key = key
++	return u.submit(t)
++}
++
++func (u *MemoryUpstream) removeUser(key string) {
+ 	u.mu.Lock()
++	defer u.mu.Unlock()
+ 	delete(u.mm, key)
++	delete(u.tm, key)
 +	delete(u.pendingUsers, key)
 +	for tk := range u.pendingTargets {
 +		if tk.key == key {
 +			delete(u.pendingTargets, tk)
 +		}
 +	}
-+	u.mu.Unlock()
-+	return u.persistAndApply(t, func() {
-+		u.mu.Lock()
-+		delete(u.mm, key)
-+		delete(u.tm, key)
-+		u.mu.Unlock()
-+	})
 +}
 +
 +func (u *MemoryUpstream) AddTargetKey(key, ip, target string) {
- 	u.mu.Lock()
--	delete(u.mm, key)
++	u.mu.Lock()
 +	if _, ok := u.tm[key]; !ok {
 +		u.tm[key] = make(map[string]Traffic)
 +	}
@@ -1058,17 +1106,15 @@ index 732c54a..ec6a6f0 100644
 +	if _, ok := u.tm[key][raw]; !ok {
 +		u.tm[key][raw] = Traffic{}
 +	}
-+	u.mu.Unlock()
+ 	u.mu.Unlock()
 +}
-+
-+func (u *MemoryUpstream) consumeTargetMemory(key, ip, target string, nr, nw int64) {
-+	u.consumeTargetMemoryAt(key, ip, target, nr, nw, time.Now().Unix())
-+}
-+
+ 
+-	if u.up == nil {
+-		return nil
 +func (u *MemoryUpstream) consumeTargetMemoryAt(key, ip, target string, nr, nw, updatedAt int64) {
 +	if _, ok := u.tm[key]; !ok {
 +		u.tm[key] = make(map[string]Traffic)
-+	}
+ 	}
 +	raw := targetKeyString(ip, target)
 +	traffic := u.tm[key][raw]
 +	traffic.Up += nr
@@ -1078,7 +1124,10 @@ index 732c54a..ec6a6f0 100644
 +	}
 +	u.tm[key][raw] = traffic
 +}
-+
+ 
+-	t := Task{Type: TaskDelete}
+-	t.Value.Password = s
+-	u.ch <- t
 +func (u *MemoryUpstream) RangeTargets(fn func(string, string, string, int64, int64)) {
 +	u.mu.RLock()
 +	defer u.mu.RUnlock()
@@ -1109,15 +1158,20 @@ index 732c54a..ec6a6f0 100644
 +		return 0, nil
 +	}
 +
++	var count int
++	t := Task{Type: TaskPruneTargets, Pruned: &count}
++	t.Value.MaxAge = maxAge
++	t.Value.MaxPerUser = maxPerUser
++	err := u.submit(t)
++	return count, err
++}
++
++func (u *MemoryUpstream) pruneMemory(maxAge time.Duration, maxPerUser int) int {
 +	now := time.Now().Unix()
 +	maxAgeSec := int64(maxAge / time.Second)
 +	memPruned := 0
 +
 +	u.mu.Lock()
-+	if u.closed {
-+		u.mu.Unlock()
-+		return 0, errMemoryUpstreamClosed
-+	}
 +	for userKey, targets := range u.tm {
 +		if maxAge > 0 {
 +			for raw, traffic := range targets {
@@ -1160,35 +1214,19 @@ index 732c54a..ec6a6f0 100644
 +			delete(u.tm, userKey)
 +		}
 +	}
- 	u.mu.Unlock()
- 
- 	if u.up == nil {
--		return nil
-+		return memPruned, nil
- 	}
-+	diskPruned := 0
-+	t := Task{Type: TaskPruneTargets, Pruned: &diskPruned}
-+	t.Value.MaxAge = maxAge
-+	t.Value.MaxPerUser = maxPerUser
-+	if err := u.persistAndApply(t, func() {}); err != nil {
-+		return memPruned, err
-+	}
-+	if diskPruned > memPruned {
-+		return diskPruned, nil
-+	}
-+	return memPruned, nil
++	u.mu.Unlock()
++
++	return memPruned
 +}
- 
--	t := Task{Type: TaskDelete}
--	t.Value.Password = s
--	u.ch <- t
++
 +func (u *MemoryUpstream) ConsumeTarget(key, ip, target string, nr, nw int64) error {
 +	u.mu.Lock()
 +	if u.closed {
 +		u.mu.Unlock()
 +		return errMemoryUpstreamClosed
 +	}
-+	u.consumeTargetMemory(key, ip, target, nr, nw)
++	updatedAt := time.Now().Unix()
++	u.consumeTargetMemoryAt(key, ip, target, nr, nw, updatedAt)
 +	if u.up != nil {
 +		if u.pendingTargets == nil {
 +			u.pendingTargets = make(map[pendingTargetKey]Traffic)
@@ -1197,16 +1235,15 @@ index 732c54a..ec6a6f0 100644
 +		delta := u.pendingTargets[tk]
 +		delta.Up += nr
 +		delta.Down += nw
++		delta.UpdatedAt = updatedAt
 +		u.pendingTargets[tk] = delta
-+	}
-+	u.mu.Unlock()
-+	if u.up != nil {
 +		u.notifyFlush()
 +	}
++	u.mu.Unlock()
  	return nil
  }
  
-@@ -178,22 +535,60 @@ func (u *MemoryUpstream) Validate(k string) bool {
+@@ -178,22 +572,83 @@ func (u *MemoryUpstream) Validate(k string) bool {
  
  func (u *MemoryUpstream) Consume(k string, nr, nw int64) error {
  	u.mu.Lock()
@@ -1226,42 +1263,33 @@ index 732c54a..ec6a6f0 100644
 +		delta.Up += nr
 +		delta.Down += nw
 +		u.pendingUsers[k] = delta
-+	}
- 	u.mu.Unlock()
-+	if u.up != nil {
 +		u.notifyFlush()
 +	}
+ 	u.mu.Unlock()
 +	return nil
 +}
  
 -	if u.up == nil {
 -		return nil
 +func (u *MemoryUpstream) ResetTraffic(key string) error {
-+	u.mu.Lock()
-+	if u.closed {
-+		u.mu.Unlock()
-+		return errMemoryUpstreamClosed
- 	}
++	t := Task{Type: TaskResetTraffic}
++	t.Value.Key = key
++	return u.submit(t)
++}
++
++func (u *MemoryUpstream) clearTraffic(key string) {
 +	if key == "" {
 +		for k := range u.mm {
 +			u.mm[k] = Traffic{}
 +		}
 +		u.tm = make(map[string]map[string]Traffic)
-+		u.pendingUsers = make(map[string]Traffic)
-+		u.pendingTargets = make(map[pendingTargetKey]Traffic)
 +	} else {
 +		if _, ok := u.mm[key]; ok {
 +			u.mm[key] = Traffic{}
 +		}
 +		delete(u.tm, key)
-+		delete(u.pendingUsers, key)
-+		for tk := range u.pendingTargets {
-+			if tk.key == key {
-+				delete(u.pendingTargets, tk)
-+			}
-+		}
-+	}
-+	u.mu.Unlock()
+ 	}
++}
  
 -	t := Task{Type: TaskConsume}
 -	t.Value.Key = k
@@ -1269,13 +1297,45 @@ index 732c54a..ec6a6f0 100644
 -	t.Value.Down = nw
 -	u.ch <- t
 -	return nil
-+	t := Task{Type: TaskResetTraffic}
-+	t.Value.Key = key
-+	return u.persistAndApply(t, func() {})
++// Only the worker resets storage. New traffic accumulates in a separate
++// batch, while readers see the original totals until the reset succeeds.
++func (u *MemoryUpstream) resetTraffic(up Upstream, key string) error {
++	resetter, ok := up.(TrafficResetter)
++	if !ok {
++		return errors.New("upstream does not support traffic reset")
++	}
++	users, targets := u.takePending()
++	err := resetter.ResetTraffic(key)
++	u.mu.Lock()
++	defer u.mu.Unlock()
++	if err == nil {
++		u.clearTraffic(key)
++		for k, delta := range u.pendingUsers {
++			if key == "" || k == key {
++				u.mm[k] = delta
++			}
++		}
++		for tk, delta := range u.pendingTargets {
++			if key == "" || tk.key == key {
++				u.consumeTargetMemoryAt(tk.key, tk.ip, tk.target, delta.Up, delta.Down, delta.UpdatedAt)
++			}
++		}
++	}
++	for k, delta := range users {
++		if err != nil || (key != "" && k != key) {
++			u.pendingUsers[k] = mergeTraffic(u.pendingUsers[k], delta)
++		}
++	}
++	for tk, delta := range targets {
++		if err != nil || (key != "" && tk.key != key) {
++			u.pendingTargets[tk] = mergeTraffic(u.pendingTargets[tk], delta)
++		}
++	}
++	return err
  }
  
  type CaddyUpstream struct {
-@@ -202,6 +597,35 @@ type CaddyUpstream struct {
+@@ -202,6 +657,35 @@ type CaddyUpstream struct {
  	logger  *zap.Logger
  }
  
@@ -1311,7 +1371,7 @@ index 732c54a..ec6a6f0 100644
  func (CaddyUpstream) CaddyModule() caddy.ModuleInfo {
  	return caddy.ModuleInfo{
  		ID:  "trojan.upstream.caddy",
-@@ -220,8 +644,17 @@ func (u *CaddyUpstream) Add(s string) error {
+@@ -220,8 +704,17 @@ func (u *CaddyUpstream) Add(s string) error {
  	b := [trojan.HeaderLen]byte{}
  	trojan.GenKey(s, b[:])
  	key := u.prefix + string(b[:])
@@ -1331,7 +1391,7 @@ index 732c54a..ec6a6f0 100644
  	}
  	traffic := Traffic{
  		Up:   0,
-@@ -238,10 +671,163 @@ func (u *CaddyUpstream) Delete(s string) error {
+@@ -238,10 +731,163 @@ func (u *CaddyUpstream) Delete(s string) error {
  	b := [trojan.HeaderLen]byte{}
  	trojan.GenKey(s, b[:])
  	key := u.prefix + x.ByteSliceToString(b[:])
@@ -1497,7 +1557,7 @@ index 732c54a..ec6a6f0 100644
  }
  
  func (u *CaddyUpstream) Range(fn func(k string, up, down int64)) {
-@@ -250,24 +836,41 @@ func (u *CaddyUpstream) Range(fn func(k string, up, down int64)) {
+@@ -250,30 +896,61 @@ func (u *CaddyUpstream) Range(fn func(k string, up, down int64)) {
  		return
  	}
  
@@ -1519,17 +1579,17 @@ index 732c54a..ec6a6f0 100644
  		}
 -		fn(strings.TrimPrefix(k, u.prefix), traffic.Up, traffic.Down)
 +		fn(userKey, traffic.Up, traffic.Down)
- 	}
- }
- 
++	}
++}
++
 +func isTrojanStorageKey(key string) bool {
 +	if len(key) != trojan.HeaderLen {
 +		return false
-+	}
+ 	}
 +	_, err := hex.DecodeString(key)
 +	return err == nil
-+}
-+
+ }
+ 
  func (u *CaddyUpstream) Validate(k string) bool {
  	key := u.prefix + k
 -	return u.storage.Exists(context.Background(), key)
@@ -1539,17 +1599,44 @@ index 732c54a..ec6a6f0 100644
 +	}
 +	traffic := Traffic{}
 +	return json.Unmarshal(b, &traffic) == nil
++}
++
++// Check for a late error after a committed write while still holding the storage lock.
++func (u *CaddyUpstream) storeTraffic(key string, data []byte) error {
++	ctx := context.Background()
++	err := u.storage.Store(ctx, key, data)
++	if err != nil {
++		if stored, readErr := u.storage.Load(ctx, key); readErr == nil && bytes.Equal(stored, data) {
++			return nil
++		}
++	}
++	return err
  }
  
  func (u *CaddyUpstream) Consume(k string, nr, nw int64) error {
-@@ -297,9 +900,196 @@ func (u *CaddyUpstream) Consume(k string, nr, nw int64) error {
- 	return u.storage.Store(context.Background(), key, b)
- }
+ 	key := u.prefix + k
  
+-	u.storage.Lock(context.Background(), key)
++	if err := u.storage.Lock(context.Background(), key); err != nil {
++		return err
++	}
+ 	defer u.storage.Unlock(context.Background(), key)
+ 
+ 	b, err := u.storage.Load(context.Background(), key)
+@@ -294,12 +971,201 @@ func (u *CaddyUpstream) Consume(k string, nr, nw int64) error {
+ 		return err
+ 	}
+ 
+-	return u.storage.Store(context.Background(), key, b)
++	return u.storeTraffic(key, b)
++}
++
 +func (u *CaddyUpstream) ConsumeTarget(k, ip, target string, nr, nw int64) error {
 +	raw := targetKeyString(ip, target)
 +	key := u.prefix + targetPrefix + k + "/" + hex.EncodeToString([]byte(raw))
-+	u.storage.Lock(context.Background(), key)
++	if err := u.storage.Lock(context.Background(), key); err != nil {
++		return err
++	}
 +	defer u.storage.Unlock(context.Background(), key)
 +	b, err := u.storage.Load(context.Background(), key)
 +	if errors.Is(err, fs.ErrNotExist) {
@@ -1569,7 +1656,7 @@ index 732c54a..ec6a6f0 100644
 +	if err != nil {
 +		return err
 +	}
-+	return u.storage.Store(context.Background(), key, b)
++	return u.storeTraffic(key, b)
 +}
 +
 +func (u *CaddyUpstream) PruneTargets(maxAge time.Duration, maxPerUser int) (int, error) {
@@ -1723,8 +1810,8 @@ index 732c54a..ec6a6f0 100644
 +		}
 +	}
 +	return nil
-+}
-+
+ }
+ 
  var (
 -	_ Upstream           = (*CaddyUpstream)(nil)
 -	_ Upstream           = (*MemoryUpstream)(nil)
@@ -1745,10 +1832,10 @@ index 732c54a..ec6a6f0 100644
  )
 diff --git a/app/upstream_test.go b/app/upstream_test.go
 new file mode 100644
-index 0000000..3a53535
+index 0000000..fda33a7
 --- /dev/null
 +++ b/app/upstream_test.go
-@@ -0,0 +1,300 @@
+@@ -0,0 +1,356 @@
 +package app
 +
 +import (
@@ -2049,11 +2136,72 @@ index 0000000..3a53535
 +		t.Fatalf("remaining targets on disk = %d, want 2", remaining)
 +	}
 +}
++
++type failingTrafficStore struct {
++	*slowResetUpstream
++	fail bool
++}
++
++func (s *failingTrafficStore) Consume(key string, up, down int64) error {
++	if s.fail && key == "a" {
++		return context.DeadlineExceeded
++	}
++	return s.slowResetUpstream.Consume(key, up, down)
++}
++func (s *failingTrafficStore) ConsumeTarget(key, ip, target string, up, down int64) error {
++	if s.fail {
++		return context.DeadlineExceeded
++	}
++	return s.slowResetUpstream.ConsumeTarget(key, ip, target, up, down)
++}
++func (s *failingTrafficStore) ResetTraffic(string) error { return context.DeadlineExceeded }
++
++func TestFailedFlushAndResetPreserveOnlyUncommittedTraffic(t *testing.T) {
++	store := &failingTrafficStore{newSlowResetUpstream(), true}
++	u := &MemoryUpstream{up: store, mm: make(map[string]Traffic), tm: make(map[string]map[string]Traffic)}
++	u.Consume("a", 1, 2)
++	u.Consume("b", 3, 4)
++	u.ConsumeTarget("a", "ip", "host", 1, 2)
++	if err := u.flushPending(store); err == nil {
++		t.Fatal("expected write error")
++	}
++	u.Consume("a", 10, 20)
++	u.ConsumeTarget("a", "ip", "host", 10, 20)
++	if err := u.resetTraffic(store, "a"); err == nil {
++		t.Fatal("expected reset error")
++	}
++	want := Traffic{Up: 11, Down: 22}
++	if u.mm["a"] != want || u.tm["a"]["ip/host"].Up != 11 {
++		t.Fatal("failed reset changed memory")
++	}
++	store.fail = false
++	if err := u.flushPending(store); err != nil {
++		t.Fatal(err)
++	}
++	if store.users["a"] != want || store.targets["a/ip/host"] != want || store.users["b"] != (Traffic{Up: 3, Down: 4}) {
++		t.Fatalf("unexpected retry totals: %v %v", store.users, store.targets)
++	}
++}
++
++func TestCleanupReportsUnflushedTraffic(t *testing.T) {
++	store := &failingTrafficStore{newSlowResetUpstream(), true}
++	u := &MemoryUpstream{mm: make(map[string]Traffic)}
++	u.startPersistenceWorker(store)
++	u.Consume("a", 1, 2)
++	if err := u.Cleanup(); err != context.DeadlineExceeded {
++		t.Fatalf("unexpected cleanup error: %v", err)
++	}
++}
 diff --git a/modules/admin/admin.go b/modules/admin/admin.go
-index 7a988a8..07ce980 100644
+index 7a988a8..7b20265 100644
 --- a/modules/admin/admin.go
 +++ b/modules/admin/admin.go
-@@ -5,6 +5,10 @@ import (
+@@ -1,10 +1,15 @@
+ package admin
+ 
+ import (
++	"container/heap"
+ 	"encoding/json"
  	"errors"
  	"io"
  	"net/http"
@@ -2064,7 +2212,7 @@ index 7a988a8..07ce980 100644
  
  	"github.com/caddyserver/caddy/v2"
  
-@@ -58,7 +62,187 @@ func (al *Admin) Routes() []caddy.AdminRoute {
+@@ -58,7 +63,221 @@ func (al *Admin) Routes() []caddy.AdminRoute {
  			Pattern: "/trojan/users/delete",
  			Handler: caddy.AdminHandlerFunc(al.DeleteUser),
  		},
@@ -2089,7 +2237,7 @@ index 7a988a8..07ce980 100644
 +			HTTPStatus: http.StatusBadRequest,
 +			Err:        errors.New(name + " must be a non-negative integer"),
 +		}
-+	}
+ 	}
 +	return v, nil
 +}
 +
@@ -2108,7 +2256,7 @@ index 7a988a8..07ce980 100644
 +	daysRaw := q.Get("max_age_days")
 +	if daysRaw == "" {
 +		daysRaw = q.Get("days")
- 	}
++	}
 +	days, err := parseNonNegativeIntParam(daysRaw, "max_age_days")
 +	if err != nil {
 +		return err
@@ -2132,6 +2280,23 @@ index 7a988a8..07ce980 100644
 +	return json.NewEncoder(w).Encode(struct {
 +		Pruned int `json:"pruned"`
 +	}{Pruned: pruned})
++}
++
++// The worst retained row is the first candidate for replacement.
++type trafficHeap struct {
++	rows   []app.TargetTraffic
++	before func(app.TargetTraffic, app.TargetTraffic) bool
++}
++
++func (h trafficHeap) Len() int           { return len(h.rows) }
++func (h trafficHeap) Less(i, j int) bool { return h.before(h.rows[j], h.rows[i]) }
++func (h trafficHeap) Swap(i, j int)      { h.rows[i], h.rows[j] = h.rows[j], h.rows[i] }
++func (h *trafficHeap) Push(v any)        { h.rows = append(h.rows, v.(app.TargetTraffic)) }
++func (h *trafficHeap) Pop() any {
++	last := len(h.rows) - 1
++	row := h.rows[last]
++	h.rows = h.rows[:last]
++	return row
 +}
 +
 +func (al *Admin) Traffic(w http.ResponseWriter, r *http.Request) error {
@@ -2171,7 +2336,57 @@ index 7a988a8..07ce980 100644
 +		return err
 +	}
 +
-+	rows := make([]app.TargetTraffic, 0)
++	compareDefault := func(a, b app.TargetTraffic) bool {
++		if a.Key != b.Key {
++			return a.Key < b.Key
++		}
++		if a.IP != b.IP {
++			return a.IP < b.IP
++		}
++		return a.Target < b.Target
++	}
++	before := func(a, b app.TargetTraffic) bool {
++		switch sortBy {
++		case "total":
++			ti := a.Up + a.Down
++			tj := b.Up + b.Down
++			if ti != tj {
++				return ti > tj
++			}
++		case "up":
++			if a.Up != b.Up {
++				return a.Up > b.Up
++			}
++		case "down":
++			if a.Down != b.Down {
++				return a.Down > b.Down
++			}
++		case "ip":
++			if a.IP != b.IP {
++				return a.IP < b.IP
++			}
++		case "target":
++			li := strings.ToLower(a.Target)
++			lj := strings.ToLower(b.Target)
++			if li != lj {
++				return li < lj
++			}
++		case "key":
++			if a.Key != b.Key {
++				return a.Key < b.Key
++			}
++		}
++		return compareDefault(a, b)
++	}
++
++	// Keep only the best offset+limit matches for small pages. Bound the
++	// heap size without adding potentially overflowing query parameters.
++	const maxHeapRows = 4096
++	keep := 0
++	if limit > 0 && offset <= maxHeapRows-limit {
++		keep = offset + limit
++	}
++	page := trafficHeap{rows: make([]app.TargetTraffic, 0), before: before}
 +	appendRow := func(row app.TargetTraffic) {
 +		if filterKey != "" && filterKey != row.Key {
 +			return
@@ -2182,7 +2397,15 @@ index 7a988a8..07ce980 100644
 +		if filterTarget != "" && filterTarget != row.Target {
 +			return
 +		}
-+		rows = append(rows, row)
++		if keep == 0 || len(page.rows) < keep {
++			page.rows = append(page.rows, row)
++			if len(page.rows) == keep {
++				heap.Init(&page)
++			}
++		} else if before(row, page.rows[0]) {
++			page.rows[0] = row
++			heap.Fix(&page, 0)
++		}
 +	}
 +	if details, ok := al.upstream.(app.TargetDetailUpstream); ok {
 +		details.RangeTargetDetails(appendRow)
@@ -2194,49 +2417,8 @@ index 7a988a8..07ce980 100644
 +		return errors.New("trojan target traffic is unavailable")
 +	}
 +
-+	compareDefault := func(i, j int) bool {
-+		if rows[i].Key != rows[j].Key {
-+			return rows[i].Key < rows[j].Key
-+		}
-+		if rows[i].IP != rows[j].IP {
-+			return rows[i].IP < rows[j].IP
-+		}
-+		return rows[i].Target < rows[j].Target
-+	}
-+	sort.Slice(rows, func(i, j int) bool {
-+		switch sortBy {
-+		case "total":
-+			ti := rows[i].Up + rows[i].Down
-+			tj := rows[j].Up + rows[j].Down
-+			if ti != tj {
-+				return ti > tj
-+			}
-+		case "up":
-+			if rows[i].Up != rows[j].Up {
-+				return rows[i].Up > rows[j].Up
-+			}
-+		case "down":
-+			if rows[i].Down != rows[j].Down {
-+				return rows[i].Down > rows[j].Down
-+			}
-+		case "ip":
-+			if rows[i].IP != rows[j].IP {
-+				return rows[i].IP < rows[j].IP
-+			}
-+		case "target":
-+			li := strings.ToLower(rows[i].Target)
-+			lj := strings.ToLower(rows[j].Target)
-+			if li != lj {
-+				return li < lj
-+			}
-+		case "key":
-+			if rows[i].Key != rows[j].Key {
-+				return rows[i].Key < rows[j].Key
-+			}
-+		}
-+		return compareDefault(i, j)
-+	})
-+
++	rows := page.rows
++	sort.Slice(rows, func(i, j int) bool { return before(rows[i], rows[j]) })
 +	if offset >= len(rows) {
 +		rows = rows[:0]
 +	} else if offset > 0 {
@@ -2252,7 +2434,7 @@ index 7a988a8..07ce980 100644
  }
  
  func (al *Admin) GetUsers(w http.ResponseWriter, r *http.Request) error {
-@@ -108,7 +292,9 @@ func (al *Admin) AddUser(w http.ResponseWriter, r *http.Request) error {
+@@ -108,7 +327,9 @@ func (al *Admin) AddUser(w http.ResponseWriter, r *http.Request) error {
  		return err
  	}
  	if user.Password != "" {
@@ -2263,7 +2445,7 @@ index 7a988a8..07ce980 100644
  	}
  
  	w.WriteHeader(http.StatusOK)
-@@ -137,7 +323,9 @@ func (al *Admin) DeleteUser(w http.ResponseWriter, r *http.Request) error {
+@@ -137,7 +358,9 @@ func (al *Admin) DeleteUser(w http.ResponseWriter, r *http.Request) error {
  		return err
  	}
  	if user.Password != "" {
@@ -2276,16 +2458,18 @@ index 7a988a8..07ce980 100644
  	w.WriteHeader(http.StatusOK)
 diff --git a/modules/admin/admin_test.go b/modules/admin/admin_test.go
 new file mode 100644
-index 0000000..50b3bd5
+index 0000000..b22c36a
 --- /dev/null
 +++ b/modules/admin/admin_test.go
-@@ -0,0 +1,97 @@
+@@ -0,0 +1,125 @@
 +package admin
 +
 +import (
 +	"encoding/json"
 +	"net/http"
 +	"net/http/httptest"
++	"slices"
++	"strconv"
 +	"testing"
 +	"time"
 +
@@ -2299,10 +2483,10 @@ index 0000000..50b3bd5
 +	maxPer int
 +}
 +
-+func (s *stubTrafficUpstream) Add(string) error               { return nil }
-+func (s *stubTrafficUpstream) Delete(string) error            { return nil }
++func (s *stubTrafficUpstream) Add(string) error                 { return nil }
++func (s *stubTrafficUpstream) Delete(string) error              { return nil }
 +func (s *stubTrafficUpstream) Range(func(string, int64, int64)) {}
-+func (s *stubTrafficUpstream) Validate(string) bool           { return true }
++func (s *stubTrafficUpstream) Validate(string) bool             { return true }
 +func (s *stubTrafficUpstream) Consume(string, int64, int64) error {
 +	return nil
 +}
@@ -2375,6 +2559,32 @@ index 0000000..50b3bd5
 +	}
 +	if resp.Pruned != 7 {
 +		t.Fatalf("pruned = %d, want 7", resp.Pruned)
++	}
++}
++
++func TestTrafficHeapMatchesFullSort(t *testing.T) {
++	stub := &stubTrafficUpstream{}
++	for i := 0; i < 97; i++ {
++		stub.rows = append(stub.rows, app.TargetTraffic{Key: strconv.Itoa(i % 4), IP: strconv.Itoa(i % 3), Target: strconv.Itoa(i), Traffic: app.Traffic{Up: int64(i % 7), Down: int64(i % 11)}})
++	}
++	al := &Admin{upstream: stub}
++	query := func(params string) []app.TargetTraffic {
++		rec := httptest.NewRecorder()
++		if err := al.Traffic(rec, httptest.NewRequest(http.MethodGet, "/trojan/traffic?sort="+params, nil)); err != nil {
++			t.Fatal(err)
++		}
++		var rows []app.TargetTraffic
++		if err := json.Unmarshal(rec.Body.Bytes(), &rows); err != nil {
++			t.Fatal(err)
++		}
++		return rows
++	}
++	for _, mode := range []string{"default", "key", "ip", "target", "up", "down", "total"} {
++		full := query(mode)
++		got := query(mode + "&offset=3&limit=5")
++		if !slices.Equal(got, full[3:8]) {
++			t.Fatalf("page mismatch for %s", mode)
++		}
 +	}
 +}
 diff --git a/modules/handler/handler.go b/modules/handler/handler.go

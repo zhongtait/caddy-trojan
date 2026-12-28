@@ -673,10 +673,16 @@ def subscription_body(server: str | None = None, port: int | None = None) -> byt
         if cached is not None:
             return cached
 
-        body = _encode_subscription(_load_nodes_unlocked(), server, port)
-        if len(_sub_cache) >= MAX_SUB_CACHE_ENTRIES:
-            _sub_cache.pop(next(iter(_sub_cache)))
+        nodes = _load_nodes_unlocked()
+
+    body = _encode_subscription(nodes, server, port)
+    with LOCK:
+        # A concurrent sync may have invalidated this snapshot during encoding.
+        if key is None or key != _sub_cache_key or key != _nodes_stat_key():
+            return body
         _sub_cache[cache_k] = body
+        if len(_sub_cache) > MAX_SUB_CACHE_ENTRIES:
+            _sub_cache.pop(next(iter(_sub_cache)))
         if server is None and port is None:
             _sub_cache_body = body
         return body

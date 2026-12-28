@@ -453,7 +453,13 @@ if ! bash -c '
   echo "$top_out" | grep -qF "googlevideo.com"
   flat_top_out=$(do_traffic --flat --top 1)
   echo "$flat_top_out" | grep -qF "googlevideo.com"
-  ! echo "$flat_top_out" | grep -qF "example.com:443"
+  [[ "$flat_top_out" != *example.com:443* ]]
+  grouped_page=$(do_traffic --offset 1 --top 1)
+  [[ "$grouped_page" != *Clash-Mac* ]]
+  flat_page=$(do_traffic --flat --sort client --offset 1 --top 1)
+  [[ "$flat_page" == *example.com:443* && "$flat_page" != *googlevideo.com* ]]
+  json_page=$(do_traffic --json --sort client --offset 1 --top 1)
+  [[ "$json_page" == *example.com:443* && "$json_page" != *googlevideo.com* && "$json_page" != *up_int* ]]
 ' _ "$traffic_test_root"; then
   rm -rf "$traffic_test_root"
   fail "traffic CLI formatting, sorting, or filtering failed"
@@ -550,6 +556,16 @@ if ! bash -c '
   do_traffic schedule enable --monthly-day 1 --prune-days 30 --max-per-user 500 --enforce-quota >/dev/null
   [ -f "$TRAFFIC_RESET_TIMER_FILE" ] && grep -qF "OnCalendar=*-*-01 00:05:00" "$TRAFFIC_RESET_TIMER_FILE"
   [ -f "$TRAFFIC_MAINTAIN_TIMER_FILE" ] && grep -qF "easytrojan traffic maintain" "$TRAFFIC_MAINTAIN_SERVICE_FILE"
+  (
+    error() { exit 1; }
+    curl() {
+      echo "$*" >> "$test_root/maintenance.calls"
+      return 1
+    }
+    if do_traffic maintain; then exit 1; fi
+    grep -qF "/trojan/traffic/prune" "$test_root/maintenance.calls"
+    grep -qF "/trojan/users" "$test_root/maintenance.calls"
+  )
   do_traffic schedule disable >/dev/null
   [ ! -f "$TRAFFIC_RESET_TIMER_FILE" ] && [ ! -f "$TRAFFIC_MAINTAIN_TIMER_FILE" ]
 ' _ "$quota_test_root"; then
